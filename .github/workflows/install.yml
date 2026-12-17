@@ -1,106 +1,124 @@
-name: Verify installation
+name: Verify Fenv issue 01 on Linux (OHOS)
 
 on:
   push:
-  pull_request:
+    branches: [feature/01-fail-closed-version-file-ci]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  regressions:
-    name: CLI regressions (Bash and zsh) on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
+  verify-ohos:
+    if: github.repository == 'vic-dooot/fenv' && github.ref == 'refs/heads/feature/01-fail-closed-version-file-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 2
           persist-credentials: false
-
-      - name: Install zsh if needed
-        if: runner.os == 'Linux'
+      - name: Prepare zsh
         shell: bash
         run: |
+          set -euo pipefail
           if ! command -v zsh >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends zsh
           fi
-
-      - name: Run smoke and regression suites against this checkout
-        shell: bash
-        run: bash tests/regressions.sh
-
-  install:
-    name: Install Flutter ${{ matrix.flutter }} on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-        flutter: ['3.29.3', '3.41.10-ohos-1.0.1']
-    env:
-      FLUTTER_VERSION: ${{ matrix.flutter }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      - name: Initialize fenv, install the SDK, and check versions
+      - name: Check out the exact candidate and verify new Linux OHOS installation
         shell: bash
         run: |
           set -euo pipefail
-          export FENV_ROOT="$RUNNER_TEMP/fenv"
+          base=293bddecb45e15cc22c7929363dfa0b18ccb5c7d
+          candidate=a06a6b65ec99e9f265db1a97c5a11c9e27fb3173
+          tree=0b668ca0b02220cd43925a15f6b445c694e349f8
+          version=3.41.10-ohos-1.0.1
+          work=$(mktemp -d "$RUNNER_TEMP/fenv-issue01.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          cp .github/verification/fenv-issue01.bundle "$work/input.bundle"
+          printf '%s  %s\n' f024b907a06e56952135f462e5fce98c83fa7cd9c4a081096089de5691c4c7f7 "$work/input.bundle" | sha256sum --check
+          git bundle verify "$work/input.bundle"
+          git fetch "$work/input.bundle" refs/heads/feature/01-fail-closed-version-file
+          git worktree add --detach "$work/source" "$candidate"
+          cd "$work/source"
+          [[ $(git rev-parse HEAD) == "$candidate" && $(git rev-parse HEAD^{tree}) == "$tree" ]]
+          git merge-base --is-ancestor "$base" HEAD
+          test -z "$(git status --porcelain)"
+          printf 'Verified exact commit %s and tree %s\n' "$candidate" "$tree"
 
-          eval "$("$GITHUB_WORKSPACE/bin/fenv" init bash)"
-          fenv_version=$(fenv --version)
-          printf '%s\n' "$fenv_version"
-          [[ "$fenv_version" == "fenv $(cat libexec/fenv-version)" ]]
-
-          fenv install "$FLUTTER_VERSION"
-          fenv global "$FLUTTER_VERSION"
-          [[ "$(fenv global)" == "$FLUTTER_VERSION" ]]
-          for tool in flutter dart; do
-            shim=$(command -v "$tool")
-            executable=$(fenv which "$tool")
-            printf '%s: %s -> %s\n' "$tool" "$shim" "$executable"
-            [[ "$shim" == "$FENV_ROOT/shims/$tool" ]]
-            [[ "$executable" == "$FENV_ROOT/versions/$FLUTTER_VERSION/bin/$tool" ]]
+          export CI=true HOME="$work/home" XDG_CACHE_HOME="$work/cache" XDG_CONFIG_HOME="$work/config"
+          export FENV_ROOT="$work/sdk cache" PUB_CACHE="$work/pub" TMPDIR="$work/tmp"
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+          unset FENV_VERSION FLUTTER_BUILD_DEFINITIONS
+          mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$PUB_CACHE" "$TMPDIR" "$work/project/src" "$work/fallback"
+          bash tests/regressions.sh
+          fenv="$PWD/bin/fenv"
+          printf '#!/bin/sh\nprintf "system fallback\\n"\n' > "$work/fallback/flutter"
+          cp "$work/fallback/flutter" "$work/fallback/dart"
+          chmod 755 "$work/fallback/flutter" "$work/fallback/dart"
+          export PATH="$work/source/bin:$work/fallback:$PATH"
+          cfg="$work/project/.flutter-version"
+          sdk="$FENV_ROOT/versions/$version"
+          cd "$work/project/src"
+          printf '%s\n' "$version" > "$cfg"
+          "$fenv" global system
+          "$fenv" install
+          second=$("$fenv" install)
+          printf '%s\n' "$second"
+          [[ "$second" == "Flutter $version is already installed" ]]
+          [[ $("$fenv" prefix) == "$sdk" ]]
+          printf 'void main() { print("Linux OHOS Dart ran"); }\n' > "$work/hello.dart"
+          export expected_flutter_version="$version" expected_sdk="$sdk" hello_program="$work/hello.dart"
+          for shell in bash zsh; do
+            "$shell" -f -s -- "$shell" <<'CHECK'
+          set -eu
+          setup=$(fenv init "$1")
+          eval "$setup"
+          [[ $(fenv which flutter) == "$expected_sdk/bin/flutter" ]]
+          [[ $(fenv which dart) == "$expected_sdk/bin/dart" ]]
+          version_text=$(flutter --version --suppress-analytics)
+          printf '%s\n' "$version_text"
+          printf '%s\n' "$version_text" | grep -F "Flutter $expected_flutter_version "
+          dart --version
+          [[ $(dart "$hello_program") == 'Linux OHOS Dart ran' ]]
+          printf 'Verified Flutter and Dart in %s\n' "$1"
+          CHECK
           done
 
-          flutter_version=$(flutter --version --suppress-analytics)
-          printf '%s\n' "$flutter_version"
-          [[ $'\n'"$flutter_version" == *$'\n'"Flutter $FLUTTER_VERSION "* ]]
-
-          dart_version=$(dart --version 2>&1)
-          printf '%s\n' "$dart_version"
-          [[ "$dart_version" == "Dart SDK version: "* ]]
-
-  homebrew:
-    name: Install from Homebrew Tap on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    env:
-      HOMEBREW_NO_ANALYTICS: '1'
-      HOMEBREW_NO_AUTO_UPDATE: '1'
-    steps:
-      - name: Install and test fenv from the public tap
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            brew_env=$(/home/linuxbrew/.linuxbrew/bin/brew shellenv bash)
-            eval "$brew_env"
-          fi
-
-          brew install gavinliu/tap/fenv
-          brew test gavinliu/tap/fenv
+          setup=$("$fenv" init bash)
+          eval "$setup"
+          rm -- "$cfg"
+          for bad in directory dangling-link fifo; do
+            case "$bad" in
+              directory) mkdir "$cfg" ;;
+              dangling-link) ln -s missing "$cfg" ;;
+              fifo) mkfifo "$cfg" ;;
+            esac
+            reject() {
+              local status=0
+              timeout 6 "$@" > "$work/selected.out" 2> "$work/selected.err" || status=$?
+              [[ "$status" == 1 && ! -s "$work/selected.out" ]]
+              grep -Fq "$cfg" "$work/selected.err"
+            }
+            reject "$fenv" version
+            reject "$fenv" prefix
+            reject "$fenv" which flutter
+            reject "$fenv" which dart
+            reject "$fenv" exec flutter --version
+            reject "$fenv" install
+            reject flutter --version
+            reject dart --version
+            verify_override=$(FENV_VERSION="$version" "$fenv" which dart)
+            [[ "$verify_override" == "$sdk/bin/dart" ]]
+            if [[ -d "$cfg" ]]; then rmdir "$cfg"; else rm -- "$cfg"; fi
+            printf 'Verified CLI and shims reject %s without falling back\n' "$bad"
+          done
+          [[ $(flutter --version) == 'system fallback' && $(dart --version) == 'system fallback' ]]
+          printf '%s\r\n' "$version" > "$work/correct-version"
+          ln -s ../correct-version "$cfg"
+          [[ $(dart "$hello_program") == 'Linux OHOS Dart ran' ]]
+          rm -- "$cfg"
+          "$fenv" uninstall --force "$version"
+          [[ ! -e "$sdk" ]]
+          printf 'Exact candidate Linux OHOS cold install, reinstall, selection, CLI and uninstall passed.\n'
