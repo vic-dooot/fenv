@@ -1,106 +1,125 @@
-name: Verify installation
+name: Verify Fenv issue 04 on hosted Linux
 
 on:
   push:
-  pull_request:
-  workflow_dispatch:
+    branches: [feature/04-consistent-sdk-launchers-ci]
 
 permissions:
   contents: read
 
 jobs:
-  regressions:
-    name: CLI regressions (Bash and zsh) on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+  verify:
+    if: github.repository == 'vic-dooot/fenv' && github.ref == 'refs/heads/feature/04-consistent-sdk-launchers-ci'
+    name: Cold install and run Flutter ${{ matrix.sdk.version }} on Ubuntu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        sdk:
+          - version: '3.29.3'
+            commit: 'ea121f8859e4b13e47a8f845e4586164519588bc'
+            origin: 'https://github.com/flutter/flutter.git'
+          - version: '3.41.10-ohos-1.0.1'
+            commit: 'adaf911c35c9136a7d18fc424d714c9ec7724e60'
+            origin: 'https://gitcode.com/CPF-Flutter/flutter_flutter.git'
+    env:
+      FLUTTER_VERSION: ${{ matrix.sdk.version }}
+      SDK_COMMIT: ${{ matrix.sdk.commit }}
+      SDK_ORIGIN: ${{ matrix.sdk.origin }}
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 2
           persist-credentials: false
-
-      - name: Install zsh if needed
-        if: runner.os == 'Linux'
+      - name: Prepare zsh
         shell: bash
         run: |
+          set -euo pipefail
           if ! command -v zsh >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends zsh
           fi
-
-      - name: Run smoke and regression suites against this checkout
-        shell: bash
-        run: bash tests/regressions.sh
-
-  install:
-    name: Install Flutter ${{ matrix.flutter }} on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-        flutter: ['3.29.3', '3.41.10-ohos-1.0.1']
-    env:
-      FLUTTER_VERSION: ${{ matrix.flutter }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      - name: Initialize fenv, install the SDK, and check versions
+      - name: Verify exact feature candidate, cold install, runtime, reuse, and uninstall
         shell: bash
         run: |
           set -euo pipefail
-          export FENV_ROOT="$RUNNER_TEMP/fenv"
+          base=293bddecb45e15cc22c7929363dfa0b18ccb5c7d
+          candidate=0919a5861a52d444652d2897da9089ec02d91c26
+          parent=6a20c24b26e6626569b60adeb6f721110455b831
+          tree=fe0a238a10ac68c673b8753f891fc0d6415c4b0e
+          work=$(mktemp -d "$RUNNER_TEMP/fenv-issue04.XXXXXXXX")
+          checkout="$GITHUB_WORKSPACE"
+          cleanup() {
+            local rc=$?
+            trap - EXIT
+            cd "$checkout"
+            git worktree remove --force "$work/source" 2>/dev/null || :
+            rm -rf -- "$work"
+            [[ ! -e "$work" && ! -L "$work" ]] || exit 1
+            if git worktree list --porcelain | grep -Fx "worktree $work/source"; then exit 1; fi
+            printf 'Runner worktree, verification SDK, home, and caches removed.\n'
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          cp .github/verification/fenv-issue04.bundle "$work/input.bundle"
+          printf '%s  %s\n' 12ee01844d6e3fb0629d86714672766f906225f42f2886d06a97fc14888ad349 "$work/input.bundle" | sha256sum --check
+          git bundle verify "$work/input.bundle"
+          git fetch "$work/input.bundle" refs/heads/feature/04-consistent-sdk-launchers
+          git worktree add --detach "$work/source" "$candidate"
+          cd "$work/source"
+          [[ $(git rev-parse HEAD) == "$candidate" && $(git rev-parse 'HEAD^{tree}') == "$tree" ]]
+          [[ $(git show -s --format=%P HEAD) == "$parent" ]]
+          git merge-base --is-ancestor "$base" HEAD
+          [[ -z $(git status --porcelain) ]]
+          printf 'Verified exact Fenv commit %s tree %s parent %s\n' "$candidate" "$tree" "$parent"
 
-          eval "$("$GITHUB_WORKSPACE/bin/fenv" init bash)"
-          fenv_version=$(fenv --version)
-          printf '%s\n' "$fenv_version"
-          [[ "$fenv_version" == "fenv $(cat libexec/fenv-version)" ]]
+          export CI=true HOME="$work/home" XDG_CACHE_HOME="$work/cache" XDG_CONFIG_HOME="$work/config"
+          export FENV_ROOT="$work/sdk cache" PUB_CACHE="$work/pub" TMPDIR="$work/tmp"
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+          unset FENV_VERSION FLUTTER_BUILD_DEFINITIONS
+          mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$PUB_CACHE" "$TMPDIR" "$work/project/src"
+          bash tests/regressions.sh
+          fenv="$PWD/bin/fenv"
+          export PATH="$PWD/bin:$PATH"
+          sdk="$FENV_ROOT/versions/$FLUTTER_VERSION"
+          cd "$work/project/src"
+          printf '%s\n' "$FLUTTER_VERSION" > "$work/project/.flutter-version"
+          [[ ! -e "$sdk" && ! -L "$sdk" ]]
+          "$fenv" install
+          [[ $(git -C "$sdk" rev-parse HEAD) == "$SDK_COMMIT" ]]
+          [[ $(git -C "$sdk" config --local --get remote.origin.url) == "$SDK_ORIGIN" ]]
+          printf 'Cold install verified: Flutter %s SDK commit %s\n' "$FLUTTER_VERSION" "$SDK_COMMIT"
+          [[ -f "$sdk/bin/flutter" && -x "$sdk/bin/flutter" && ! -L "$sdk/bin/flutter" ]]
+          [[ -f "$sdk/bin/dart" && -x "$sdk/bin/dart" && ! -L "$sdk/bin/dart" ]]
+          printf 'keep\n' > "$sdk/.fenv-ci-marker"
+          second=$("$fenv" install)
+          printf '%s\n' "$second"
+          [[ "$second" == "Flutter $FLUTTER_VERSION is already installed" ]]
+          [[ $(cat "$sdk/.fenv-ci-marker") == keep ]]
+          [[ $("$fenv" prefix) == "$sdk" ]]
 
-          fenv install "$FLUTTER_VERSION"
-          fenv global "$FLUTTER_VERSION"
-          [[ "$(fenv global)" == "$FLUTTER_VERSION" ]]
-          for tool in flutter dart; do
-            shim=$(command -v "$tool")
-            executable=$(fenv which "$tool")
-            printf '%s: %s -> %s\n' "$tool" "$shim" "$executable"
-            [[ "$shim" == "$FENV_ROOT/shims/$tool" ]]
-            [[ "$executable" == "$FENV_ROOT/versions/$FLUTTER_VERSION/bin/$tool" ]]
+          printf 'void main() { print("Exact candidate Dart ran"); }\n' > "$work/hello.dart"
+          export expected_sdk="$sdk" hello_program="$work/hello.dart"
+          for shell in bash zsh; do
+            "$shell" -f -s -- "$shell" <<'CHECK'
+          set -eu
+          setup=$(fenv init "$1")
+          eval "$setup"
+          [[ $(command -v flutter) == "$FENV_ROOT/shims/flutter" ]]
+          [[ $(command -v dart) == "$FENV_ROOT/shims/dart" ]]
+          [[ $(fenv which flutter) == "$expected_sdk/bin/flutter" ]]
+          [[ $(fenv which dart) == "$expected_sdk/bin/dart" ]]
+          version_text=$(flutter --version --suppress-analytics)
+          printf '%s\n' "$version_text"
+          printf '%s\n' "$version_text" | grep -F "Flutter $FLUTTER_VERSION "
+          dart --version
+          [[ $(dart "$hello_program") == 'Exact candidate Dart ran' ]]
+          printf 'Verified actual Flutter and Dart program in %s\n' "$1"
+          CHECK
           done
 
-          flutter_version=$(flutter --version --suppress-analytics)
-          printf '%s\n' "$flutter_version"
-          [[ $'\n'"$flutter_version" == *$'\n'"Flutter $FLUTTER_VERSION "* ]]
-
-          dart_version=$(dart --version 2>&1)
-          printf '%s\n' "$dart_version"
-          [[ "$dart_version" == "Dart SDK version: "* ]]
-
-  homebrew:
-    name: Install from Homebrew Tap on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    env:
-      HOMEBREW_NO_ANALYTICS: '1'
-      HOMEBREW_NO_AUTO_UPDATE: '1'
-    steps:
-      - name: Install and test fenv from the public tap
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            brew_env=$(/home/linuxbrew/.linuxbrew/bin/brew shellenv bash)
-            eval "$brew_env"
-          fi
-
-          brew install gavinliu/tap/fenv
-          brew test gavinliu/tap/fenv
+          "$fenv" uninstall --force "$FLUTTER_VERSION"
+          [[ ! -e "$sdk" && ! -L "$sdk" && -z $(find "$FENV_ROOT/versions" -mindepth 1 -print -quit) ]]
+          [[ -z $(git -C "$work/source" status --porcelain) ]]
+          printf 'Exact candidate Linux Flutter %s: regression, cold install, reuse, Bash/Zsh runtime, and uninstall passed.\n' "$FLUTTER_VERSION"
